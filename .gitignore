@@ -1,0 +1,14 @@
+# Secrets: device local keys and Tuya cloud API credentials
+devices.json
+tinytuya.json
+snapshot.json
+tuya-raw.json
+*.key
+
+# Local state
+data/
+venv/
+.venv/
+__pycache__/
+*.pyc
+.DS_Store

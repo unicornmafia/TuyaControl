@@ -1,0 +1,13 @@
+services:
+  tuyacontrol:
+    build: .
+    image: tuyacontrol:latest
+    container_name: tuyacontrol
+    restart: unless-stopped
+    ports:
+      # Localhost only: the panel has no login. Change to "8765:8765"
+      # to reach it from other devices (e.g. your phone) on the LAN.
+      - "127.0.0.1:8765:8765"
+    volumes:
+      - ./devices.json:/config/devices.json:ro   # device keys stay out of the image
+      - ./data:/data                              # saved presets
