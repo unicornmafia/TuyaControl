@@ -4,6 +4,10 @@ services:
     image: tuyacontrol:latest
     container_name: tuyacontrol
     restart: unless-stopped
+    # Run as the host user that owns devices.json (mode 600) and data/,
+    # so the container can read the keys and save presets on Linux hosts.
+    # Override with e.g. `PUID=$(id -u) PGID=$(id -g) docker compose up -d`.
+    user: "${PUID:-1000}:${PGID:-1000}"
     ports:
       # Localhost only: the panel has no login. Change to "8765:8765"
       # to reach it from other devices (e.g. your phone) on the LAN.
