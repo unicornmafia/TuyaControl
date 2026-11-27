@@ -33,9 +33,10 @@ Features:
    docker compose up -d --build
    ```
 
-   Then open <http://127.0.0.1:8765>. To reach it from your phone, change the port
-   mapping in `docker-compose.yml` to `"8765:8765"`. The panel has no login, so only do
-   this on a network you trust.
+   Then open `http://<host>:8765` from any device on your LAN (e.g. your phone).
+   The panel has **no login**, so anyone on the network can control the lights. On an
+   untrusted network, change the port mapping in `docker-compose.yml` to
+   `"127.0.0.1:8765:8765"` to make it localhost-only.
 
    Or run it directly:
 

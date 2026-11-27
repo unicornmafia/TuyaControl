@@ -9,9 +9,9 @@ services:
     # Override with e.g. `PUID=$(id -u) PGID=$(id -g) docker compose up -d`.
     user: "${PUID:-1000}:${PGID:-1000}"
     ports:
-      # Localhost only: the panel has no login. Change to "8765:8765"
-      # to reach it from other devices (e.g. your phone) on the LAN.
-      - "127.0.0.1:8765:8765"
+      # Reachable from other devices on the LAN (e.g. your phone).
+      # The panel has no login: use "127.0.0.1:8765:8765" for localhost only.
+      - "8765:8765"
     volumes:
       - ./devices.json:/config/devices.json:ro   # device keys stay out of the image
       - ./data:/data                              # saved presets
