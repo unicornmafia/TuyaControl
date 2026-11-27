@@ -160,6 +160,25 @@ def apply(code, hexval):
     device(bulb.set_value, dp, hexval)
 
 
+# Factory settings read from the device. Used (with any later successful
+# read) so the panel can still show and edit options while it's offline.
+FACTORY_DPS = {
+    "24": "000003e803e8",
+    "102": "ffff3207ff000000ff00ffff000000ffff00ff00ffffffffff",
+    "103": "ffff3207ff000000ff00ffff000000ffff00ff00ffffffffff",
+    "104": "ffff3207ff000000ff00ffff000000ffff00ff00ffffffffff",
+    "105": "ffff3207ff000000ff00ffff000000ffff00ff00ffffffffff",
+    "106": "00000100" + "00" * 18,
+    "107": "00003200" + "00" * 18,
+    "108": "00320000",
+    "109": "00010300ff000000ffffffff00",
+    "110": "00320601ff0000ffff0000ff0000ffff0000ffff00ffffffff",
+    "111": "00320700ff0000ffff0000ff0000ffff0000ffff00ffffffff",
+    "112": "00000600ff000000ff000000ffffff0000ffffff00ff",
+}
+last_dps = dict(FACTORY_DPS)  # updated by every successful read
+
+
 def read_status():
   # After a write the device may answer with a stale reply or a partial
   # update holding only the changed DPs; retry until we get the full set.
@@ -167,8 +186,19 @@ def read_status():
   for _ in range(3):
     result = device(bulb.status)
     if "21" in result.get("dps", {}):
+      last_dps.update(result["dps"])
       break
   return result
+
+
+def all_opts(dps):
+  opts = {}
+  for c, _, dp, _ in MODES:
+    o = decode(c, dps.get(str(dp)))
+    if c != "colour":
+      o["raw"] = dps.get(str(dp), "")
+    opts[c] = o
+  return opts
 
 
 def load_presets():
@@ -615,10 +645,10 @@ async function init() {
   const r = await send({action:'state'});
   if (r.opts) state.opts = r.opts;
   if (r.presets) presets = r.presets;
-  if (r.offline) return;
-  state.mode = r.mode || null;
+  state.mode = r.mode || null;   // unknown while offline
   renderModes();
   if (state.mode && modeInfo(state.mode)) selectMode(state.mode, false);
+  else if (selected) selectMode(selected, false);   // e.g. after Retry: refresh open panel
 }
 init();
 </script>
@@ -658,15 +688,12 @@ class Handler(BaseHTTPRequestHandler):
       elif act == "off":
         device(bulb.turn_off)
       elif act == "state":
-        resp["presets"] = load_presets()  # available even if lights are offline
+        # Presets and last-known options stay available if the lights are offline.
+        resp["presets"] = load_presets()
+        resp["opts"] = all_opts(last_dps)
         dps = read_status().get("dps", {})
         resp["mode"] = dps.get("21")
-        resp["opts"] = {}
-        for c, _, dp, _ in MODES:
-          o = decode(c, dps.get(str(dp)))
-          if c != "colour":
-            o["raw"] = dps.get(str(dp), "")
-          resp["opts"][c] = o
+        resp["opts"] = all_opts({**last_dps, **dps})
       elif act == "activate":
         device(bulb.set_value, 21, code)
       elif act == "set":
