@@ -1,4 +1,4 @@
-from http.server import BaseHTTPRequestHandler, HTTPServer
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import colorsys
 import html
 import json
@@ -26,8 +26,33 @@ bulb = tinytuya.BulbDevice(
     address=dev.get("ip", "Auto"),
     local_key=dev["key"],
     version=float(dev.get("version", 3.3)),
+    # Fail fast when the lights are offline. tinytuya's defaults
+    # (5 tries x 5s timeout + 5s delay) blocked each request for ~50s+.
+    connection_timeout=3,
+    connection_retry_limit=2,
+    connection_retry_delay=1,
 )
 bulb.set_socketPersistent(True)
+
+# The server is multi-threaded, but the device connection is not thread-safe
+# and the controller only accepts one connection: serialize device access.
+DEVICE_LOCK = threading.Lock()
+
+# tinytuya reports failures as returned dicts rather than exceptions.
+NETWORK_ERRORS = {"901", "902", "905", "914"}  # unreachable / timeout / bad key
+
+
+class DeviceOffline(Exception):
+  pass
+
+
+def device(fn, *args):
+  """Call a tinytuya method under the lock, raising DeviceOffline on network errors."""
+  with DEVICE_LOCK:
+    result = fn(*args)
+  if isinstance(result, dict) and str(result.get("Err")) in NETWORK_ERRORS:
+    raise DeviceOffline(result.get("Error") or "device unreachable")
+  return result
 
 # --- 2. Mode / option schema (reverse engineered from the device) ---
 # Each animation keeps its settings in its own DP as a hex string:
@@ -130,16 +155,17 @@ def apply(code, hexval):
   """Write a mode's settings; this also activates the mode."""
   dp = MODE_BY_CODE[code][2]
   if code == "colour":
-    bulb.set_multiple_values({"21": "colour", "24": hexval})
+    device(bulb.set_multiple_values, {"21": "colour", "24": hexval})
   else:
-    bulb.set_value(dp, hexval)
+    device(bulb.set_value, dp, hexval)
 
 
 def read_status():
   # After a write the device may answer with a stale reply or a partial
   # update holding only the changed DPs; retry until we get the full set.
+  # Network errors raise DeviceOffline immediately (no retry).
   for _ in range(3):
-    result = bulb.status()
+    result = device(bulb.status)
     if "21" in result.get("dps", {}):
       break
   return result
@@ -210,6 +236,13 @@ HTML_PAGE = """<!DOCTYPE html>
 </head>
 <body>
   <h2>💡 TuyaControl <span class="hint" style="font-weight:400">— __DEVICE_NAME__</span></h2>
+
+  <div class="card hidden" id="offline" style="background:#7f1d1d;">
+    <div class="row" style="margin-bottom:0;">
+      <span style="flex:1;"><strong>Lights offline</strong><br><span class="hint" style="color:#fecaca;" id="offlineMsg">Can't reach the controller. Check that it's powered on and on Wi-Fi.</span></span>
+      <button class="small" onclick="init()">Retry</button>
+    </div>
+  </div>
 
   <div class="card">
     <div class="row">
@@ -301,6 +334,7 @@ async function send(payload) {
     const res = await fetch('/cmd', { method:'POST', body: JSON.stringify(payload) });
     const data = await res.json();
     $('status').innerText = data.status;
+    $('offline').classList.toggle('hidden', !data.offline);
     return data;
   } catch (e) {
     $('status').innerText = 'Error: ' + e;
@@ -577,9 +611,11 @@ async function inspectDPs() {
 
 async function init() {
   renderModes();
+  $('status').innerText = 'Connecting to lights...';
   const r = await send({action:'state'});
   if (r.opts) state.opts = r.opts;
   if (r.presets) presets = r.presets;
+  if (r.offline) return;
   state.mode = r.mode || null;
   renderModes();
   if (state.mode && modeInfo(state.mode)) selectMode(state.mode, false);
@@ -606,10 +642,7 @@ class Handler(BaseHTTPRequestHandler):
     ]
     page = HTML_PAGE.replace("__MODES__", json.dumps(modes)).replace(
         "__DEVICE_NAME__", html.escape(DEVICE_NAME))
-    self.send_response(200)
-    self.send_header("Content-type", "text/html; charset=utf-8")
-    self.end_headers()
-    self.wfile.write(page.encode())
+    self._reply(200, "text/html; charset=utf-8", page.encode())
 
   def do_POST(self):
     length = int(self.headers["Content-Length"])
@@ -621,10 +654,11 @@ class Handler(BaseHTTPRequestHandler):
       if code is not None and code not in MODE_BY_CODE:
         raise ValueError(f"unknown mode {code!r}")
       if act == "on":
-        bulb.turn_on()
+        device(bulb.turn_on)
       elif act == "off":
-        bulb.turn_off()
+        device(bulb.turn_off)
       elif act == "state":
+        resp["presets"] = load_presets()  # available even if lights are offline
         dps = read_status().get("dps", {})
         resp["mode"] = dps.get("21")
         resp["opts"] = {}
@@ -633,9 +667,8 @@ class Handler(BaseHTTPRequestHandler):
           if c != "colour":
             o["raw"] = dps.get(str(dp), "")
           resp["opts"][c] = o
-        resp["presets"] = load_presets()
       elif act == "activate":
-        bulb.set_value(21, code)
+        device(bulb.set_value, 21, code)
       elif act == "set":
         raw = encode(code, payload["opts"])
         apply(code, raw)
@@ -667,21 +700,33 @@ class Handler(BaseHTTPRequestHandler):
         resp["result"] = read_status()
       else:
         raise ValueError(f"unknown action {act!r}")
+    except DeviceOffline as e:
+      resp["status"] = f"Lights offline: {e}"
+      resp["offline"] = True
+      resp["result"] = {"error": str(e)}
     except Exception as e:
       resp["status"] = f"Error: {e}"
       resp["result"] = {"error": str(e)}
 
-    self.send_response(200)
-    self.send_header("Content-type", "application/json")
-    self.end_headers()
-    self.wfile.write(json.dumps(resp).encode())
+    self._reply(200, "application/json", json.dumps(resp).encode())
+
+  def _reply(self, code, ctype, body):
+    try:
+      self.send_response(code)
+      self.send_header("Content-type", ctype)
+      self.end_headers()
+      self.wfile.write(body)
+    except (BrokenPipeError, ConnectionResetError):
+      pass  # client gave up waiting; nothing to do
 
   def log_message(self, format, *args):
     pass  # Keep terminal clean
 
 
 if __name__ == "__main__":
-  server = HTTPServer((LISTEN_HOST, LISTEN_PORT), Handler)
+  # Threaded so the page and health checks never queue behind a slow device call.
+  ThreadingHTTPServer.daemon_threads = True
+  server = ThreadingHTTPServer((LISTEN_HOST, LISTEN_PORT), Handler)
   url = f"http://127.0.0.1:{LISTEN_PORT}"
   print(f"Control panel listening on {LISTEN_HOST}:{LISTEN_PORT} ({url})", flush=True)
   if OPEN_BROWSER:
